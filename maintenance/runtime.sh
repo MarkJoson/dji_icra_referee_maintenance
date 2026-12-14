@@ -2,80 +2,31 @@
 ROOT=${RM_MAINT_ROOT:-}
 . "$ROOT/etc/rm-maint/common.sh"
 
-# Add missing device host keys and validate the configuration before reloading it.
-configure_ssh_host_keys() (
-    set -eu
-    directory=$ROOT/etc/ssh
-    config=$directory/sshd_config
-    sshd=$ROOT/usr/sbin/sshd
-    [ -d "$directory" ] && [ ! -L "$directory" ] || exit 1
-    [ -f "$config" ] && [ ! -L "$config" ] || exit 1
-
-    work=$(mktemp -d "$directory/.rm-maint-ssh.XXXXXX")
-    trap 'rm -rf "$work"' EXIT
-    trap 'exit 1' HUP INT TERM
-    mkdir -p "$ROOT/var/empty"
-    chmod 700 "$ROOT/var/empty"
-    cp -p "$config" "$work/original"
-
-    # Prepend global directives so Match blocks keep their existing scope.
-    for type in ed25519 ecdsa; do
-        key=$directory/ssh_host_${type}_key
-        [ ! -L "$key" ] && [ ! -L "$key.pub" ] || exit 1
-        if [ ! -e "$key" ]; then
-            ssh-keygen -q -t "$type" -N '' -f "$work/$type"
-            mv -f "$work/$type" "$key"
-            mv -f "$work/$type.pub" "$key.pub"
-        fi
-        [ -s "$key" ] && [ -f "$key" ] || exit 1
-        if ! awk -v key="$key" 'tolower($1) == "hostkey" && $2 == key { found=1 } END { exit !found }' "$work/original"; then
-            printf 'HostKey %s\n' "$key" >> "$work/extra"
-        fi
-    done
-    if [ ! -s "$work/extra" ]; then
-        status ssh_host_keys already_configured
-        exit 0
-    fi
-
-    # Retain the stock RSA identity when converting implicit defaults.
-    if ! awk 'tolower($1) == "hostkey" { found=1 } END { exit !found }' "$work/original"; then
-        rsa=$directory/ssh_host_rsa_key
-        if [ -s "$rsa" ]; then printf 'HostKey %s\n' "$rsa" >> "$work/extra"; fi
-    fi
-    cp -p "$work/original" "$work/new"
-    cat "$work/extra" "$work/original" > "$work/new"
-    "$sshd" -t -f "$work/new"
-    cmp -s "$config" "$work/original"
-    if [ -r "$STATE/backup.path" ]; then
-        read -r backup < "$STATE/backup.path"
-        if [ -d "$backup" ] && [ ! -e "$backup/sshd_config" ]; then
-            cp -p "$work/original" "$backup/sshd_config"
-        fi
-    fi
-    mv -f "$work/new" "$config"
-    sync
-
-    # Reload only the vendor or maintenance SSH master with this config.
-    if listening 22; then
-        for command_line in "$PROC"/[0-9]*/cmdline; do
-            [ -r "$command_line" ] || continue
-            command=$(tr '\000' ' ' < "$command_line" 2>/dev/null) || continue
-            case "$command" in
-                "$sshd -D -f $config "|"$sshd -D -e -f $config ")
-                    pid_dir=${command_line%/cmdline}
-                    if [ "$(readlink "$pid_dir/exe" 2>/dev/null)" = "$sshd" ] &&
-                       kill -HUP "${pid_dir##*/}"; then
-                        status ssh_host_keys reloaded
-                        exit 0
-                    fi
+# rm_deamon only runs `killall -q wifiapp`, which misses wifiapp_v2 and leaves
+# its OLED frozen on "Updating..." after an upgrade. Terminate any running
+# wifiapp_v2 so either --watch-switch respawns the new binary or rm_deamon
+# resumes stock wifiapp.
+refresh_upgraded_v2() {
+    for p in "$PROC"/[0-9]*; do
+        [ -r "$p/comm" ] || continue
+        name=$(cat "$p/comm" 2>/dev/null) || continue
+        [ "$name" = wifiapp_v2 ] || continue
+        if [ -n "$ROOT" ]; then
+            exe=$(readlink "$p/exe" 2>/dev/null) || exe=
+            case "$exe" in
+                "$ROOT"/*) ;;
+                *)
+                    cmd=$(tr '\000' ' ' < "$p/cmdline" 2>/dev/null) || cmd=
+                    case "$cmd" in
+                        *"$ROOT"/*) ;;
+                        *) continue ;;
+                    esac
                     ;;
             esac
-        done
-        status ssh_host_keys ready_on_restart
-    else
-        status ssh_host_keys configured
-    fi
-)
+        fi
+        kill -TERM "${p##*/}" 2>/dev/null || :
+    done
+}
 
 runtime_lock=$STATE/runtime.lock
 if [ "${1:-}" != --runtime-locked ]; then
@@ -116,7 +67,8 @@ printf '%s %s\n' "$$" "$(stamp "$$" /proc)" > "$runtime_lock/pid.new" &&
     mv "$runtime_lock/pid.new" "$runtime_lock/pid" || exit 1
 
 # Keep errexit active inside host key setup and handle its result afterward.
-configure_ssh_host_keys >> "$STATE/ssh.log" 2>&1
+if listening 22; then ssh_up=1; else ssh_up=0; fi
+configure_ssh_host_keys "$ssh_up" >> "$STATE/ssh.log" 2>&1
 if [ "$?" -ne 0 ]; then status ssh_host_keys failed; fi
 
 # Preserve existing SSH listeners and authentication settings.
@@ -169,6 +121,7 @@ else
     if wait_listener tcp 60012; then status tcp started; else status tcp start_failed; fi
 fi
 
+refresh_upgraded_v2
 status runtime finished
 trap - EXIT HUP INT TERM
 release_runtime_lock || exit 1

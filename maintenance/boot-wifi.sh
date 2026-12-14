@@ -9,6 +9,13 @@ fi
 mkdir "$STATE/wifi.once" 2>/dev/null || exit 0
 exec >> "$STATE/wifi.log" 2>&1
 
+# Self-heal missing Ed25519/ECDSA SSH host keys if a prior upgrade was
+# interrupted before runtime.sh completed; fast no-op once configured.
+if [ ! -f "$STATE/runtime.status" ] && [ -x "$ROOT/usr/sbin/sshd" ] &&
+   [ -f "$ROOT/etc/ssh/sshd_config" ]; then
+    configure_ssh_host_keys >> "$STATE/ssh.log" 2>&1 || status ssh_host_keys failed
+fi
+
 wifi_mode() {
     [ "$(cat "$ROOT/etc/robomaster/config/api_mode" 2>/dev/null | tr -d ' \t\r\n')" = 0 ]
 }

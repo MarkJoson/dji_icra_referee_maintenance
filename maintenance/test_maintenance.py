@@ -862,5 +862,54 @@ assert not os.path.exists(sys.argv[2]+"/started")
         first.close(); second.close()
 
 
+    def test_boot_heals_missing_or_empty_ssh_host_keys_idempotently(self):
+        self.wifi_fixture()
+        write(self.root / 'etc/robomaster/config/api_mode', '1\n')
+        write(self.root / 'etc/ssh/sshd_config', 'HostKey /etc/ssh/ssh_host_rsa_key\n')
+        write(self.root / 'etc/ssh/ssh_host_rsa_key', 'rsa-key\n', 0o600)
+        write(self.root / 'etc/ssh/ssh_host_ed25519_key', '', 0o600)
+        executable(self.root / 'usr/sbin/sshd', 'exit 0\n')
+        executable(self.stubs / 'ssh-keygen', '''
+out=
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = -f ]; then out=$2; shift 2; continue; fi
+    shift
+done
+echo "keygen:$out" >> "$RM_MAINT_ROOT/keygen.log"
+printf 'private-key\n' > "$out"
+printf 'public-key\n' > "$out.pub"
+''')
+        rc, _, err = self.run_script(self.base / 'boot-wifi.sh')
+        self.assertEqual(rc, 0, err)
+        self.assertEqual((self.state / 'ssh_host_keys.status').read_text().strip(), 'configured')
+        self.assertEqual((self.state / 'wifi.status').read_text().strip(), 'skipped_api_mode_enabled')
+        cfg = (self.root / 'etc/ssh/sshd_config').read_text()
+        self.assertIn(f'HostKey {self.root}/etc/ssh/ssh_host_ed25519_key', cfg)
+        self.assertIn(f'HostKey {self.root}/etc/ssh/ssh_host_ecdsa_key', cfg)
+        self.assertTrue((self.root / 'etc/ssh/ssh_host_ed25519_key').stat().st_size > 0)
+        self.assertTrue((self.root / 'etc/ssh/ssh_host_ecdsa_key').stat().st_size > 0)
+        first_log = (self.root / 'keygen.log').read_text()
+        self.assertEqual(len(first_log.splitlines()), 2)
+        (self.state / 'wifi.once').rmdir()
+        rc, _, err = self.run_script(self.base / 'boot-wifi.sh')
+        self.assertEqual(rc, 0, err)
+        self.assertEqual((self.state / 'ssh_host_keys.status').read_text().strip(), 'already_configured')
+        self.assertEqual((self.root / 'keygen.log').read_text(), first_log)
+
+    def test_runtime_terminates_preupgrade_wifiapp_v2(self):
+        script = self.runtime_fixture()
+        v2 = self.base / 'bin/wifiapp_v2'
+        executable(v2, 'exec /bin/sleep 30\n')
+        proc = subprocess.Popen([str(v2)], env=self.env, start_new_session=True)
+        self.processes.append(proc)
+        # Runtime fixture uses real /proc for live child detection when pointed at /proc.
+        self.root.joinpath('proc', str(proc.pid)).mkdir(parents=True, exist_ok=True)
+        write(self.root / f'proc/{proc.pid}/comm', 'wifiapp_v2\n')
+        write(self.root / f'proc/{proc.pid}/cmdline', f'{v2}\0')
+        rc, _, err = self.run_script(script)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(proc.wait(timeout=3), -signal.SIGTERM)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
